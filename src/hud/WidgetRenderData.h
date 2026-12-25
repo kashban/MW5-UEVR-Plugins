@@ -23,6 +23,17 @@ struct HUDWidgetRenderData {
     WidgetType                       Type;
 };
 
+// World-space marker drawn by the renderer itself, there is no widget texture behind it
+struct LeadMarkerRenderData {
+    bool Visible = false;
+    vec3 WorldPosition{};
+    mat4 View{}; // World to view space
+    mat4 Projection{};
+    mat4 ZoomView{};
+    mat4 ZoomProjection{};
+    bool HasZoomView = false;
+};
+
 struct MarkerWidgetRenderData {
     FPrimitiveComponentId            ComponentId{};
     ComPtr<ID3D11Texture2D>          Texture;

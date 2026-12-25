@@ -10,6 +10,11 @@ namespace Offsets {
     inline uintptr_t FRendererModule_BeginRenderingViewFamily_Offset = 0; // 0x1CF3260;
     inline uintptr_t SCanvas_OnPaint_Offset                          = 0; // 0x186D670;
 
+    inline uintptr_t UpdateLookAtActor_Offset                       = 0; // 0xFEAD10 in v1.16.405, optional
+
+    // MechViewComponent function that traces along the camera and broadcasts OnCurrentLookActorChanged
+    static auto UpdateLookAtActor_Bytes =
+            "40 55 53 57 48 8D AC 24 30 FF FF FF 48 81 EC D0 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 B0 00 00 00 48 8B 81 A8 00 00 00 0F B6 FA 48 8B D9 48 85 C0 75 05 E8 ?? ?? ?? ?? F3 0F 10 80 E8 05";
     static auto AddMotionBlurVelocityPass_Bytes =
             "48 8B C4 48 89 58 08 48 89 70 10 48 89 78 18 55 41 54 41 55 41 56 41 57 48 8D A8 18 FF FF FF 48 81 EC C0 01 00 00 0F 29 70 C8 0F 29 78 B8";
     static auto AddMotionBlurFilterPass_Bytes =
@@ -29,6 +34,9 @@ namespace Offsets {
             Log::LogError("[Offsets] Failed to get .text section");
             return false;
         }
+
+        // Optional: only the crosshair friend/foe reaction depends on it
+        Find(text.value(), "UpdateLookAtActor", UpdateLookAtActor_Bytes, UpdateLookAtActor_Offset);
 
         if (!Find(text.value(), "AddMotionBlurVelocityPass", AddMotionBlurVelocityPass_Bytes, AddMotionBlurVelocityPass_Offset))
             return false;

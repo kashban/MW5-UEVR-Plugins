@@ -276,7 +276,8 @@ void Renderer::RenderHUD(HUDWidgetRenderData                         widgets[4],
                          const FScreenPassTextureViewportParameters& viewport,
                          FRDGTexture*                                sceneColor,
                          FRDGTexture*                                renderTarget,
-                         bool                                        inMech) {
+                         bool                                        inMech,
+                         const LeadMarkerRenderData&                 leadMarker) {
     ID3D11Device*        rawDevice = nullptr;
     ComPtr<ID3D11Device> dvc;
     // Flushes command list
@@ -405,6 +406,7 @@ void Renderer::RenderHUD(HUDWidgetRenderData                         widgets[4],
 
                 // Render markers to the 2D camera overlay RT - corrective scale has already been applied in the MVPs and the MVPs are from the 2D camera
                 RenderMarkersToCurrentRT(ctx.Get(), &markers, 0);
+                RenderLeadMarkerToCurrentRT(dvc.Get(), ctx.Get(), leadMarker, true, zoomLevel);
             }
 
             if (!ZoomCameraMarkerRTV || !ZoomCameraMarkerSRV)
@@ -431,6 +433,7 @@ void Renderer::RenderHUD(HUDWidgetRenderData                         widgets[4],
             ctx->RSSetViewports(1, &viewPort);
             ctx->OMSetRenderTargets(1, HUDTarget.RTV.GetAddressOf(), nullptr);
             RenderMarkersToCurrentRT(ctx.Get(), &markers, eye);
+            RenderLeadMarkerToCurrentRT(dvc.Get(), ctx.Get(), leadMarker, false, 1.0f);
         }
 
         for (int i = 0; i < 4; ++i) {
@@ -527,6 +530,64 @@ void Renderer::RenderMarkersToCurrentRT(ID3D11DeviceContext* ctx, const std::vec
         ID3D11ShaderResourceView* nullSrv[1] = {nullptr};
         ctx->PSSetShaderResources(0, 1, nullSrv);
     }
+}
+
+// Embedded so that no additional shader file has to be deployed
+static constexpr char LEAD_MARKER_PS[] = R"(
+struct PSIn {
+    float4 SVPosition : SV_Position;
+    float2 UV : TEXCOORD0;
+};
+
+float4 Main(PSIn i) : SV_Target {
+    float2 p    = abs(i.UV - 0.5f) * 2.0f;
+    float  d    = p.x + p.y;
+    float  aa   = max(fwidth(d), 0.0001f);
+    float  ring = smoothstep(0.72f - aa, 0.72f, d) * (1.0f - smoothstep(0.95f - aa, 0.95f, d));
+    float  dotA = 1.0f - smoothstep(0.16f, 0.16f + aa, d);
+    float  a    = max(ring, dotA);
+    clip(a - 0.01f);
+    return float4(1.0f, 0.72f, 0.02f, a);
+}
+)";
+
+void Renderer::RenderLeadMarkerToCurrentRT(ID3D11Device* dvc, ID3D11DeviceContext* ctx, const LeadMarkerRenderData& marker, const bool zoomCamera, const float zoomLevel) {
+    if (!marker.Visible || LeadMarkerPSFailed || zoomCamera && !marker.HasZoomView)
+        return;
+
+    if (!LeadMarkerPS) {
+        ComPtr<ID3DBlob> blob, err;
+        if (FAILED(D3DCompile(LEAD_MARKER_PS, sizeof(LEAD_MARKER_PS) - 1, "LeadMarkerPS", nullptr, nullptr, "Main", "ps_5_0", 0, 0, &blob, &err)) ||
+            FAILED(dvc->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &LeadMarkerPS))) {
+            Log::LogError("Lead marker shader failed: %s", err ? (const char*)err->GetBufferPointer() : "unknown");
+            LeadMarkerPSFailed = true;
+            return;
+        }
+    }
+
+    // View space is X right, Y up, Z forward
+    const auto& view   = zoomCamera ? marker.ZoomView : marker.View;
+    const auto& proj   = zoomCamera ? marker.ZoomProjection : marker.Projection;
+    const vec3  center = vec3(view * vec4(marker.WorldPosition, 1.0f));
+    if (center.z < 100.0f)
+        return;
+
+    // Constant apparent size, facing the viewer, at the real distance so both eyes converge on it
+    const float halfSize = center.z * 0.0115f / max(zoomLevel, 1.0f);
+    const mat4  mvp      = proj * scale(translate(mat4(1), center), vec3(halfSize, halfSize, 1.0f));
+
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx->Map(QuadConstantsCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        return;
+    ((QuadConstants*)m.pData)->MVP = mvp;
+    ctx->Unmap(QuadConstantsCB.Get(), 0);
+
+    ctx->PSSetShader(LeadMarkerPS.Get(), nullptr, 0);
+    ctx->Draw(6, 0);
+    ctx->PSSetShader(PassthroughPS.Get(), nullptr, 0);
+
+    if (!LeadMarkerDrawn.exchange(true))
+        Log::LogInfo("Lead marker drawn in 3D at %.0f m", center.z / 100.0f);
 }
 
 void Renderer::CreateZoomCameraMarkerRT(ID3D11Device*                     dvc,

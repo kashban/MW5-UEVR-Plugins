@@ -2,6 +2,8 @@
 
 #include <PluginExtension.h>
 #include <MW5.h>
+#include <atomic>
+#include <mutex>
 #include "WidgetRenderData.h"
 
 class Renderer;
@@ -25,6 +27,45 @@ private:
     float                               ZoomLevel[3]{};
     bool                                InMech[3]{};
     bool                                CurrentlyInMech      = false;
+
+    API::UObject* MechView   = nullptr;
+    API::UObject* HUDManager = nullptr;
+
+    // Shared between the game thread and the render thread
+    std::mutex SharedMutex;
+    vec3       AimOrigin{};
+    vec3       AimDirection{};
+    uint64_t   AimTime = 0;
+    vec3       LeadPosition{};
+    uint64_t   LeadTime = 0;
+    mat4       ZoomView{};
+    mat4       ZoomProjection{};
+    uint64_t   ZoomViewTime = 0;
+
+    // Render thread only, keeps both eyes on the same position
+    bool LatchedLeadVisible = false;
+    vec3 LatchedLeadPosition{};
+
+    // Game thread only
+    API::UObject* LastLookActor     = nullptr;
+    vec4          OriginalColors[3] = {vec4(1.0f), vec4(1.0f), vec4(1.0f)};
+    bool          CrosshairIsRed    = false;
+    uint64_t      LastAimLogTime    = 0;
+    uint32_t      LookUpdateCount   = 0;
+    bool          LeadMarkerLogged  = false;
+
+    static inline BP_FUNC ProjectWorldToScreen_Original = nullptr;
+
+    using UpdateLookAtActorFn = void(__fastcall *)(API::UObject* mechView, bool force);
+    static inline FunctionHook<UpdateLookAtActorFn> UpdateLookAtActor{"UMechViewComponent::UpdateLookAtActor"};
+
+    static void  MechViewComponent_UpdateLookAtActor(API::UObject* mechView, bool force);
+    static void* OnProjectWorldToScreen(API::UObject* context, FFrame* frame, void* result);
+
+    void                 OnLookActorUpdated(float aimAngle, bool redirected);
+    int32_t              GetAttitudeToPlayer(API::UObject* actor) const;
+    void                 SetCrosshairHostile(bool hostile);
+    LeadMarkerRenderData GetLeadMarker(const FSceneView* view, bool firstEye);
 
     void Reset();
 

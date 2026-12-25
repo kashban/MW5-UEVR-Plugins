@@ -2,6 +2,10 @@
 #include "Renderer.h"
 #include "Offsets.h"
 #include <RE.h>
+#include <glm/gtx/quaternion.hpp>
+
+// Data older than this is treated as gone
+static constexpr uint64_t STALE_MS = 200;
 
 HUD::HUD() {
     Instance                  = this;
@@ -21,6 +25,8 @@ HUD::~HUD() {
     PostProcessMotionBlur::AddMotionBlurVelocityPass.Uninstall();
     FRendererModule::BeginRenderingViewFamily.Uninstall();
     SCanvas::OnPaint.Uninstall();
+    if (UpdateLookAtActor.Installed)
+        UpdateLookAtActor.Uninstall();
 }
 
 void HUD::OnInitialize() {
@@ -29,6 +35,211 @@ void HUD::OnInitialize() {
     FMotionBlurFilterPS::TRDGLambdaPass::ExecuteImpl.DetourOffset(Offsets::ExecuteImpl_Offset, &FMotionBlurFilterPS_TRDGLambdaPass_ExecuteImpl);
     FRendererModule::BeginRenderingViewFamily.DetourOffset(Offsets::FRendererModule_BeginRenderingViewFamily_Offset, &FRendererModule_BeginRenderingViewFamily);
     SCanvas::OnPaint.DetourOffset(Offsets::SCanvas_OnPaint_Offset, &SCanvas_OnPaint);
+
+    if (Offsets::UpdateLookAtActor_Offset)
+        UpdateLookAtActor.DetourOffset(Offsets::UpdateLookAtActor_Offset, &MechViewComponent_UpdateLookAtActor);
+
+    if (const auto gameplayStatics = API::get()->find_uobject<API::UClass>(L"Class /Script/Engine.GameplayStatics"))
+        AddEventHook(gameplayStatics, L"ProjectWorldToScreen", &OnProjectWorldToScreen, &ProjectWorldToScreen_Original);
+    else
+        LogError("Failed to find GameplayStatics class, lead marker stays in 2D");
+}
+
+// The game looks for the actor the player is aiming at along its camera component. In VR that is not where the torso crosshair is seen,
+// so point the camera transform along the line from the player's eyes through the crosshair for the duration of the trace.
+void HUD::MechViewComponent_UpdateLookAtActor(API::UObject* mechView, const bool force) {
+    auto* self = Instance;
+    if (!self->CurrentlyInMech || !mechView || mechView != self->MechView) {
+        UpdateLookAtActor.OriginalFn(mechView, force);
+        return;
+    }
+
+    vec3 origin, direction;
+    bool valid;
+    {
+        std::scoped_lock lock(self->SharedMutex);
+        origin    = self->AimOrigin;
+        direction = self->AimDirection;
+        valid     = self->AimTime != 0 && GetTickCount64() - self->AimTime < STALE_MS;
+    }
+
+    // Same component the native function reads its transform from
+    auto* camera = *(USceneComponent**)((uintptr_t)mechView + 0x208);
+    float angle  = 0.0f;
+
+    if (valid && camera) {
+        auto&      transform   = camera->ComponentToWorld;
+        const quat rotation    = transform.Rotation;
+        const vec3 translation = transform.Translation;
+        angle                  = degrees(acos(clamp(dot(normalize(rotation * vec3(1, 0, 0)), direction), -1.0f, 1.0f)));
+
+        transform.Rotation    = glm::rotation(vec3(1, 0, 0), direction);
+        transform.Translation = origin;
+        UpdateLookAtActor.OriginalFn(mechView, force);
+        transform.Rotation    = rotation;
+        transform.Translation = translation;
+    } else {
+        UpdateLookAtActor.OriginalFn(mechView, force);
+    }
+
+    self->OnLookActorUpdated(angle, valid && camera);
+}
+
+void HUD::OnLookActorUpdated(const float aimAngle, const bool redirected) {
+    LookUpdateCount++;
+
+    const auto actorPtr = MechView->get_property_data<API::UObject*>(L"CurrentLookAtActor");
+    if (!actorPtr)
+        return;
+
+    const auto actor   = *actorPtr;
+    const bool changed = actor != LastLookActor;
+    const auto now     = GetTickCount64();
+
+    if (changed) {
+        LastLookActor      = actor;
+        const int attitude = actor ? GetAttitudeToPlayer(actor) : -1;
+        // Buildings and props of the enemy faction are hostile as well, only react to mechs, vehicles and turrets
+        static const auto pawnClass = API::get()->find_uobject<API::UClass>(L"Class /Script/Engine.Pawn");
+        const bool        isPawn    = actor && pawnClass && actor->is_a(pawnClass);
+        SetCrosshairHostile(attitude == 2 && isPawn);
+        LogInfo("Look actor: %s, attitude %d (0 friendly, 1 neutral, 2 hostile), pawn %d, camera/crosshair angle %.2f, redirected %d",
+                actor ? WideToNarrow(actor->get_fname()->to_string().c_str()).c_str() : "none", attitude, (int)isPawn, aimAngle, (int)redirected);
+    }
+
+    if (now - LastAimLogTime > 15000) {
+        LogInfo("Look check: %u updates, camera/crosshair angle %.2f, redirected %d", LookUpdateCount, aimAngle, (int)redirected);
+        LastAimLogTime  = now;
+        LookUpdateCount = 0;
+    }
+}
+
+int32_t HUD::GetAttitudeToPlayer(API::UObject* actor) const {
+    static const auto utils = API::get()->find_uobject<API::UClass>(L"Class /Script/MechWarrior.MWBlueprintUtils");
+    static const auto fn    = utils ? utils->find_function(L"GetAttitudeToPlayer") : nullptr;
+    if (!fn)
+        return -1;
+
+    struct {
+        API::UObject* WorldContext;
+        API::UObject* Actor;
+        uint8_t       ReturnValue;
+        uint8_t       Pad[15];
+    } params{Pawn, actor, 1, {}};
+
+    utils->get_class_default_object()->process_event(fn, &params);
+    return params.ReturnValue;
+}
+
+// The crosshair the player sees consists of three widgets: the short diagonal lines (torso), the circle with the scale (arms target) and the
+// center dot (arms). Color all of them, the diagonal lines alone are hardly noticeable.
+void HUD::SetCrosshairHostile(const bool hostile) {
+    if (hostile == CrosshairIsRed || !HUDManager)
+        return;
+
+    static constexpr const wchar_t* images[3][2] = {{L"VR_TorsoCrosshair_Widget", L"TorsoCrossHair"},
+                                                    {L"VR_ArmsTargetCrosshair_Widget", L"ArmsTargetCrosshair"},
+                                                    {L"VR_ArmsCrosshair_Widget", L"ArmsCrosshair"}};
+
+    // The overlay shader multiplies the color, a full red would be tone mapped to pink
+    const vec4 red = vec4(0.35f, 0.0f, 0.0f, 1.0f);
+
+    for (int i = 0; i < 3; i++) {
+        const auto widget = HUDManager->get_property_data<API::UObject*>(images[i][0]);
+        if (!widget || !*widget)
+            continue;
+        const auto image = (*widget)->get_property_data<API::UObject*>(images[i][1]);
+        if (!image || !*image)
+            continue;
+        const auto color = (*image)->get_property_data<vec4>(L"ColorAndOpacity");
+        if (!color)
+            continue;
+
+        vec4 newColor;
+        if (hostile) {
+            if (*color != red)
+                OriginalColors[i] = *color;
+            newColor = red;
+        } else {
+            // The HUD theme may have been applied in the meantime, keep its color then
+            newColor = *color == red ? OriginalColors[i] : *color;
+        }
+
+        (*image)->call_function(L"SetColorAndOpacity", &newColor);
+    }
+
+    CrosshairIsRed = hostile;
+}
+
+// YetAnotherMechlab's targeting computer (NAV_TC_Actor) projects the lead position to a flat screen widget, which has the wrong depth in VR.
+// Take the world position it passes in, draw it ourselves at the correct depth and hide the flat widget.
+void* HUD::OnProjectWorldToScreen(API::UObject* context, FFrame* frame, void* const result) {
+    const uint8_t* code = frame->Code;
+    void*          ret  = ProjectWorldToScreen_Original(context, frame, result);
+
+    auto* self = Instance;
+    if (!self->CurrentlyInMech || !self->Pawn || !frame->Node || !frame->Object || !frame->Locals || !code)
+        return ret;
+
+    // Parameters are (local variable PlayerController, local variable WorldPosition, ...), each is a zero opcode followed by the property
+    if (code[0] != 0 || code[9] != 0)
+        return ret;
+
+    if (wcscmp(frame->Node->get_fname()->to_string().c_str(), L"ExecuteUbergraph_NAV_TC_Actor") != 0)
+        return ret;
+
+    const auto mech = frame->Object->get_property_data<API::UObject*>(L"Mechreff");
+    if (!mech || *mech != self->Pawn)
+        return ret;
+
+    const auto property = *(API::FProperty* const*)(code + 10);
+    const vec3 position = *(const vec3*)(frame->Locals + property->get_offset());
+    {
+        std::scoped_lock lock(self->SharedMutex);
+        self->LeadPosition = position;
+        self->LeadTime     = GetTickCount64();
+    }
+
+    if (!self->LeadMarkerLogged) {
+        self->LeadMarkerLogged = true;
+        self->LogInfo("Lead marker: world position %.0f %.0f %.0f", position.x, position.y, position.z);
+    }
+
+    // Only hide the flat one once ours has been drawn
+    if (self->Renderer->LeadMarkerDrawn) {
+        const auto widget = frame->Object->get_property_data<API::UObject*>(L"shootme");
+        if (widget && *widget) {
+            const auto visibility = (*widget)->get_property_data<uint8_t>(L"Visibility");
+            if (visibility && *visibility != 2) {
+                uint8_t params[16] = {2}; // ESlateVisibility::Hidden
+                (*widget)->call_function(L"SetVisibility", params);
+                self->LogInfo("Lead marker: flat widget hidden");
+            }
+        }
+    }
+
+    return ret;
+}
+
+LeadMarkerRenderData HUD::GetLeadMarker(const FSceneView* view, const bool firstEye) {
+    LeadMarkerRenderData data;
+    std::scoped_lock     lock(SharedMutex);
+    const auto           now = GetTickCount64();
+
+    if (firstEye) {
+        LatchedLeadVisible  = LeadTime != 0 && now - LeadTime < STALE_MS;
+        LatchedLeadPosition = LeadPosition;
+    }
+
+    const auto& matrices = view->ViewMatrices;
+    data.Visible         = LatchedLeadVisible;
+    data.WorldPosition   = LatchedLeadPosition;
+    data.View            = matrices.TranslatedViewMatrix * translate(mat4(1), matrices.PreViewTranslation);
+    data.Projection      = matrices.ProjectionNoAAMatrix;
+    data.HasZoomView     = ZoomViewTime != 0 && now - ZoomViewTime < STALE_MS;
+    data.ZoomView        = ZoomView;
+    data.ZoomProjection  = ZoomProjection;
+    return data;
 }
 
 int32_t HUD::SCanvas_OnPaint(SCanvas* self,
@@ -65,6 +276,17 @@ void HUD::Reset() {
     Brightness        = nullptr;
     CurrentZoomLevel  = nullptr;
     CurrentBrightness = 1.0f;
+    MechView          = nullptr;
+    HUDManager        = nullptr;
+    LastLookActor     = nullptr;
+    CrosshairIsRed    = false;
+    LeadMarkerLogged  = false;
+    {
+        std::scoped_lock lock(SharedMutex);
+        AimTime      = 0;
+        LeadTime     = 0;
+        ZoomViewTime = 0;
+    }
 
     for (auto& w : HUDWidgets) {
         w.ComponentId       = FPrimitiveComponentId{};
@@ -140,6 +362,8 @@ bool HUD::OnNewPawn(API::UObject* activePawn) {
     }
 
     TargetBoxId = ((UPrimitiveComponent*)targetBox)->ComponentId;
+    MechView    = mechView;
+    HUDManager  = hudManager;
 
     LogInfo("Mech HUD references acquired");
     return true;
@@ -203,6 +427,14 @@ void HUD::FWidget3DSceneProxy_GetDynamicMeshElements(FWidget3DSceneProxy*       
     const bool isZoomCamera = views.Count == 1 && view->bIsSceneCapture;
     const bool isMainPass   = views.Count == 2 || view->StereoPass == eSSP_FULL && !isZoomCamera;
 
+    if (isZoomCamera) {
+        const auto&      matrices = view->ViewMatrices;
+        std::scoped_lock lock(Instance->SharedMutex);
+        Instance->ZoomView       = matrices.TranslatedViewMatrix * translate(mat4(1), matrices.PreViewTranslation);
+        Instance->ZoomProjection = matrices.ProjectionNoAAMatrix;
+        Instance->ZoomViewTime   = GetTickCount64();
+    }
+
     if (widget) {
         // HUD widget, only render in the main pass
         if (isMainPass)
@@ -241,6 +473,22 @@ void HUD::ProcessHUDWidget(const FWidget3DSceneProxy*       proxy,
 
 
     const auto& m = GetModelMatrix(proxy->LocalToWorld, widget->RenderTargetSizeX, widget->RenderTargetSizeY, 1.0f);
+
+    if (widget->Type == WidgetType::TorsoCrosshair) {
+        // Remember where the player sees the crosshair, used on the game thread to find the actor behind it
+        vec3 eyes(0.0f);
+        for (auto eye = 0; eye < views.Count; eye++)
+            eyes -= views.Data[eye]->ViewMatrices.PreViewTranslation;
+        eyes /= (float)views.Count;
+
+        const vec3 toCrosshair = vec3(proxy->LocalToWorld[3]) - eyes;
+        if (const float distance = length(toCrosshair); distance > 1.0f) {
+            std::scoped_lock lock(Instance->SharedMutex);
+            Instance->AimOrigin    = eyes;
+            Instance->AimDirection = toCrosshair / distance;
+            Instance->AimTime      = GetTickCount64();
+        }
+    }
 
     // Cache the required data for our post-process pass
     for (auto eye = 0; eye < views.Count; eye++) {
@@ -337,8 +585,10 @@ void HUD::FMotionBlurFilterPS_TRDGLambdaPass_ExecuteImpl(FMotionBlurFilterPS::TR
     const auto& renderTarget = params->RenderTargets.Outputs[0].Texture;
     const float zoomLevel    = Instance->ZoomLevel[frameNumber % 3];
     const bool  inMech       = Instance->InMech[frameNumber % 3] && Instance->CurrentlyInMech;
+    const bool  firstEye     = pass != eSSP_RIGHT_EYE && pass != eSSP_RIGHT_EYE_SIDE;
+    const auto  leadMarker   = Instance->GetLeadMarker(view, firstEye);
     Instance->Renderer->RenderHUD(Instance->HUDWidgets, Instance->MarkerWidgets, Instance->CurrentBrightness, zoomLevel, pass, frameNumber, viewport, sceneColor, renderTarget,
-                                  inMech);
+                                  inMech, leadMarker);
 }
 
 bool HUD::ValidateMech() {

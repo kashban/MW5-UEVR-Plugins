@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MW5.h"
+#include <atomic>
 #include <wrl/client.h>
 using Microsoft::WRL::ComPtr;
 
@@ -28,11 +29,16 @@ public:
                    const FScreenPassTextureViewportParameters& viewport,
                    FRDGTexture*                                sceneColor,
                    FRDGTexture*                                renderTarget,
-                   bool                                        inMech);
+                   bool                                        inMech,
+                   const LeadMarkerRenderData&                 leadMarker);
+
+    std::atomic<bool> LeadMarkerDrawn = false;
 
 private:
     ComPtr<ID3D11VertexShader>       TexturedQuadVS;
     ComPtr<ID3D11PixelShader>        HUDOverlayPS;
+    ComPtr<ID3D11PixelShader>        LeadMarkerPS;
+    bool                             LeadMarkerPSFailed = false;
     ComPtr<ID3D11VertexShader>       FullScreenVS;
     ComPtr<ID3D11PixelShader>        PassthroughPS;
     ComPtr<ID3D11InputLayout>        InputLayout;
@@ -161,6 +167,7 @@ private:
     static bool CompileAndCreatePixelShader(ID3D11Device* dvc, const wchar_t* filename, ID3D11PixelShader** ps, ID3DBlob** b);
     bool        EnsurePipeline(ID3D11Device* dvc);
     void        RenderMarkersToCurrentRT(ID3D11DeviceContext* ctx, const std::vector<MarkerWidgetRenderData>* markers, int32_t eye) const;
+    void        RenderLeadMarkerToCurrentRT(ID3D11Device* dvc, ID3D11DeviceContext* ctx, const LeadMarkerRenderData& marker, bool zoomCamera, float zoomLevel);
     static void CreateZoomCameraMarkerRT(ID3D11Device*                     dvc,
                                          int32_t                           width,
                                          int32_t                           height,
